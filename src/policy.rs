@@ -1,0 +1,297 @@
+use crate::config::PolicyConfig;
+use crate::model::{ObfuscationTelemetry, SignalScores, SymbolHit};
+
+pub const SYM_PHISHING: &str = "MAMMOTH_PHISHING";
+pub const SYM_SCAM_BEC: &str = "MAMMOTH_SCAM_BEC";
+pub const SYM_SPAM_BULK: &str = "MAMMOTH_SPAM_BULK";
+pub const SYM_PROMPT_INJ: &str = "MAMMOTH_PROMPT_INJ";
+pub const SYM_LEGIT_TX: &str = "MAMMOTH_LEGIT_TX";
+pub const SYM_NEWSLETTER: &str = "MAMMOTH_NEWSLETTER";
+pub const SYM_UNCERTAIN: &str = "MAMMOTH_UNCERTAIN";
+pub const SYM_OBFUSCATION: &str = "MAMMOTH_OBFUSCATION";
+
+#[derive(Debug, Clone)]
+pub struct PolicyDecision {
+    pub verdict: String,
+    pub symbols: Vec<SymbolHit>,
+    pub summary: String,
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn scale_weight(base_weight: f64, prob: f64, threshold: f64) -> f64 {
+    // Scale gently from 0.70x at threshold up to 1.00x at prob=1.0 so higher
+    // calibrated certainty produces proportionally stronger Rspamd scores.
+    let span = (1.0 - threshold).max(0.05);
+    let frac = ((prob - threshold) / span).clamp(0.0, 1.0);
+    round2(base_weight * (0.70 + 0.30 * frac))
+}
+
+fn make_hit(
+    name: &str,
+    active_score: f64,
+    probability: f64,
+    option: String,
+    shadow_mode: bool,
+) -> SymbolHit {
+    SymbolHit {
+        name: name.to_string(),
+        score: if shadow_mode { 0.0 } else { active_score },
+        active_score,
+        probability: round2(probability),
+        option,
+    }
+}
+
+pub fn evaluate_policy(
+    signals: &SignalScores,
+    obf: &ObfuscationTelemetry,
+    cfg: &PolicyConfig,
+) -> PolicyDecision {
+    let mut symbols = Vec::new();
+    let mut malicious_hit = false;
+
+    if signals.phishing >= cfg.phishing_threshold {
+        malicious_hit = true;
+        let w = scale_weight(
+            cfg.phishing_weight,
+            signals.phishing,
+            cfg.phishing_threshold,
+        );
+        symbols.push(make_hit(
+            SYM_PHISHING,
+            w,
+            signals.phishing,
+            format!("p={:.2};cat={}", signals.phishing, signals.category),
+            cfg.shadow_mode,
+        ));
+    }
+
+    if signals.scam_bec >= cfg.scam_bec_threshold {
+        malicious_hit = true;
+        let w = scale_weight(
+            cfg.scam_bec_weight,
+            signals.scam_bec,
+            cfg.scam_bec_threshold,
+        );
+        symbols.push(make_hit(
+            SYM_SCAM_BEC,
+            w,
+            signals.scam_bec,
+            format!("p={:.2};cat={}", signals.scam_bec, signals.category),
+            cfg.shadow_mode,
+        ));
+    }
+
+    if signals.spam_bulk >= cfg.spam_bulk_threshold {
+        malicious_hit = true;
+        let w = scale_weight(
+            cfg.spam_bulk_weight,
+            signals.spam_bulk,
+            cfg.spam_bulk_threshold,
+        );
+        symbols.push(make_hit(
+            SYM_SPAM_BULK,
+            w,
+            signals.spam_bulk,
+            format!("p={:.2};cat={}", signals.spam_bulk, signals.category),
+            cfg.shadow_mode,
+        ));
+    }
+
+    if signals.prompt_injection >= cfg.prompt_injection_threshold {
+        malicious_hit = true;
+        let w = scale_weight(
+            cfg.prompt_injection_weight,
+            signals.prompt_injection,
+            cfg.prompt_injection_threshold,
+        );
+        symbols.push(make_hit(
+            SYM_PROMPT_INJ,
+            w,
+            signals.prompt_injection,
+            format!("p={:.2}", signals.prompt_injection),
+            cfg.shadow_mode,
+        ));
+    }
+
+    let obf_total = obf.zero_width_chars + obf.bidi_override_chars;
+    if obf_total >= cfg.obfuscation_min_chars
+        || obf.bidi_override_chars > 0
+        || obf.mixed_script_in_subject_or_from
+    {
+        let active_w = if malicious_hit { 2.0 } else { 0.5 };
+        symbols.push(make_hit(
+            SYM_OBFUSCATION,
+            active_w,
+            1.0,
+            format!(
+                "zw={};bidi={};mix={}",
+                obf.zero_width_chars, obf.bidi_override_chars, obf.mixed_script_in_subject_or_from
+            ),
+            cfg.shadow_mode,
+        ));
+    }
+
+    let newsletter_prob = signals
+        .category_probabilities
+        .get("newsletter")
+        .copied()
+        .unwrap_or(0.0);
+    if !malicious_hit
+        && (signals.category == "newsletter" || newsletter_prob >= cfg.newsletter_threshold)
+    {
+        symbols.push(make_hit(
+            SYM_NEWSLETTER,
+            0.0,
+            newsletter_prob.max(if signals.category == "newsletter" {
+                0.75
+            } else {
+                0.0
+            }),
+            format!("cat=newsletter;p={newsletter_prob:.2}"),
+            cfg.shadow_mode,
+        ));
+    }
+
+    // Protective transactional score ONLY fires if NO malicious signal crossed threshold.
+    if !malicious_hit && signals.legit_transactional >= cfg.legit_tx_threshold {
+        let w = scale_weight(
+            cfg.legit_tx_weight,
+            signals.legit_transactional,
+            cfg.legit_tx_threshold,
+        );
+        symbols.push(make_hit(
+            SYM_LEGIT_TX,
+            w,
+            signals.legit_transactional,
+            format!(
+                "p={:.2};cat={}",
+                signals.legit_transactional, signals.category
+            ),
+            cfg.shadow_mode,
+        ));
+    }
+
+    let max_malicious = signals
+        .phishing
+        .max(signals.scam_bec)
+        .max(signals.spam_bulk)
+        .max(signals.prompt_injection);
+
+    if !malicious_hit && max_malicious >= cfg.uncertain_low && max_malicious < cfg.uncertain_high {
+        symbols.push(make_hit(
+            SYM_UNCERTAIN,
+            0.0,
+            max_malicious,
+            format!("max_mal={max_malicious:.2};cat={}", signals.category),
+            cfg.shadow_mode,
+        ));
+    }
+
+    let verdict = if signals.phishing >= cfg.phishing_threshold {
+        "phishing"
+    } else if signals.scam_bec >= cfg.scam_bec_threshold {
+        "scam_bec"
+    } else if signals.prompt_injection >= cfg.prompt_injection_threshold {
+        "prompt_injection"
+    } else if signals.spam_bulk >= cfg.spam_bulk_threshold {
+        "spam_bulk"
+    } else if signals.legit_transactional >= cfg.legit_tx_threshold {
+        "legit_transactional"
+    } else if signals.category == "newsletter" {
+        "newsletter"
+    } else if max_malicious >= cfg.uncertain_low {
+        "uncertain"
+    } else {
+        "ham"
+    }
+    .to_string();
+
+    let summary = format!(
+        "verdict={verdict} cat={} phish={:.2} bec={:.2} spam={:.2} inj={:.2} legit={:.2}{}",
+        signals.category,
+        signals.phishing,
+        signals.scam_bec,
+        signals.spam_bulk,
+        signals.prompt_injection,
+        signals.legit_transactional,
+        if cfg.shadow_mode { " [shadow]" } else { "" }
+    );
+
+    PolicyDecision {
+        verdict,
+        symbols,
+        summary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn shadow_mode_zeroes_scores_but_preserves_active_scores() {
+        let signals = SignalScores {
+            phishing: 0.95,
+            scam_bec: 0.20,
+            spam_bulk: 0.80,
+            prompt_injection: 0.05,
+            legit_transactional: 0.01,
+            category: "phishing".into(),
+            category_probabilities: BTreeMap::new(),
+        };
+        let cfg = PolicyConfig {
+            shadow_mode: true,
+            ..Default::default()
+        };
+        let dec = evaluate_policy(&signals, &ObfuscationTelemetry::default(), &cfg);
+        assert_eq!(dec.verdict, "phishing");
+        assert!(dec.symbols.iter().all(|s| s.score == 0.0));
+        let phish = dec.symbols.iter().find(|s| s.name == SYM_PHISHING).unwrap();
+        assert!(phish.active_score >= 9.0);
+    }
+
+    #[test]
+    fn active_mode_emits_negative_score_for_legit_transactional_only_when_clean() {
+        let signals = SignalScores {
+            phishing: 0.02,
+            scam_bec: 0.01,
+            spam_bulk: 0.03,
+            prompt_injection: 0.01,
+            legit_transactional: 0.96,
+            category: "transactional".into(),
+            category_probabilities: BTreeMap::new(),
+        };
+        let cfg = PolicyConfig {
+            shadow_mode: false,
+            ..Default::default()
+        };
+        let dec = evaluate_policy(&signals, &ObfuscationTelemetry::default(), &cfg);
+        assert_eq!(dec.verdict, "legit_transactional");
+        let tx = dec.symbols.iter().find(|s| s.name == SYM_LEGIT_TX).unwrap();
+        assert!(tx.score < 0.0);
+    }
+
+    #[test]
+    fn malicious_signal_blocks_protective_legit_credit() {
+        let signals = SignalScores {
+            phishing: 0.90,
+            scam_bec: 0.10,
+            spam_bulk: 0.20,
+            prompt_injection: 0.05,
+            legit_transactional: 0.92,
+            category: "phishing".into(),
+            category_probabilities: BTreeMap::new(),
+        };
+        let cfg = PolicyConfig {
+            shadow_mode: false,
+            ..Default::default()
+        };
+        let dec = evaluate_policy(&signals, &ObfuscationTelemetry::default(), &cfg);
+        assert!(dec.symbols.iter().all(|s| s.name != SYM_LEGIT_TX));
+    }
+}

@@ -1,0 +1,8 @@
+/target
+*.key
+*.env
+*.secret
+*.jsonl
+*.log
+.DS_Store
+config/rspamd-mammoth.local.toml

@@ -1,0 +1,35 @@
+# Merge into /opt/mailcow-dockerized/docker-compose.override.yml
+#
+# Security hardened: non-root distroless image (UID 65532), read-only rootfs,
+# dropped capabilities, secret files mounted read-only (chown 65532:65532, chmod 0400),
+# isolated on mailcow-network with no host port published.
+
+services:
+  rspamd-mammoth:
+    build:
+      context: /opt/rspamd-mammoth
+      dockerfile: Dockerfile
+    image: rspamd-mammoth:local
+    container_name: mailcowdockerized-rspamd-mammoth-1
+    restart: always
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    environment:
+      - RUST_LOG=info,rspamd_mammoth=info
+    # Optional custom host mapping if your Mammoth endpoint runs behind a private relay:
+    # extra_hosts:
+    #   - "mammoth.example.com=10.0.0.10"
+    volumes:
+      - ./data/conf/rspamd-mammoth/config.toml:/etc/rspamd-mammoth/config.toml:ro
+      - ./data/conf/rspamd-mammoth/mammoth.key:/run/secrets/mammoth_api_key:ro
+      # - ./data/conf/rspamd-mammoth/fallback.key:/run/secrets/fallback_api_key:ro
+      - ./data/logs/rspamd-mammoth:/var/log/rspamd-mammoth:rw
+    tmpfs:
+      - /tmp:noexec,nosuid,size=16m
+    networks:
+      mailcow-network:
+        aliases:
+          - rspamd-mammoth

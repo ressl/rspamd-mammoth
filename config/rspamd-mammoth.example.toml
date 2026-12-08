@@ -1,0 +1,86 @@
+# rspamd-mammoth configuration
+# Defaults are safe for Mailcow production rollouts: shadow_mode = true emits
+# all MAMMOTH_* symbols with score = 0.0 so you can compare side-by-side
+# against Rspamd's existing GPT_SPAM before enabling active scoring.
+
+[server]
+bind = "0.0.0.0:8080"
+max_body_bytes = 262144        # 256 KiB hard limit per HTTP request
+max_concurrency = 16           # Max concurrent upstream Mammoth calls
+request_timeout_ms = 7500      # Hard end-to-end budget (well below Postfix 30s milter timeout)
+# Optional shared bearer/header secret between Rspamd Lua and this sidecar
+# auth_token_file = "/run/secrets/sidecar_token"
+
+[mammoth]
+url = "http://localhost:8000/v1/systemone"
+model = "mammoth-1"
+timeout_ms = 6000
+debias = 1
+# Read API key from a chmod-600 secret file or env var (optional for unauthenticated local servers)
+api_key_file = "/run/secrets/mammoth_api_key"
+api_key_env = "MAMMOTH_API_KEY"
+
+# Optional fallback to any OpenAI-compatible chat endpoint (e.g. Ollama, vLLM, OpenAI)
+# when Mammoth-1 is unavailable or its circuit breaker is open.
+[fallback]
+enabled = false
+url = "https://api.openai.com/v1/chat/completions"
+model = "gpt-4o-mini"
+timeout_ms = 5000
+max_tokens = 256
+api_key_file = "/run/secrets/fallback_api_key"
+api_key_env = "FALLBACK_API_KEY"
+
+[cache]
+enabled = true
+capacity = 4096
+ttl_secs = 300                 # Coalesce & cache duplicate waves for 5 minutes
+
+[circuit_breaker]
+failure_threshold = 5          # Open breaker after 5 consecutive upstream failures
+cooldown_secs = 30             # Probe again after 30s (Half-Open)
+
+[sanitize]
+max_subject_chars = 512
+max_body_chars = 6000
+max_url_domains = 30
+max_attachments = 20
+
+[policy]
+# Shadow mode: emit all matched MAMMOTH_* symbols with weight = 0.0 (observe-only).
+# Flip to false once calibration via `rspamd-mammoth replay` looks solid.
+shadow_mode = true
+
+# Probability thresholds (calibrated [0.0, 1.0]) and active-mode Rspamd weights.
+phishing_threshold = 0.83
+phishing_weight = 10.0
+
+scam_bec_threshold = 0.75
+scam_bec_weight = 10.0
+
+spam_bulk_threshold = 0.65
+spam_bulk_weight = 4.5
+
+prompt_injection_threshold = 0.65
+prompt_injection_weight = 6.0
+
+# Protective negative weight only fires when no malicious signal triggered.
+legit_tx_threshold = 0.80
+legit_tx_weight = -2.5
+
+# Informational symbol (always weight 0.0, useful for Sieve sorting / analytics).
+newsletter_threshold = 0.70
+
+# Emit MAMMOTH_UNCERTAIN (weight 0.0) when signals fall in the gray zone.
+uncertain_low = 0.35
+uncertain_high = 0.65
+
+# Apply extra weight multiplier if zero-width/bidi obfuscation is heavily present
+# AND a malicious signal triggered.
+obfuscation_min_chars = 6
+
+[audit]
+enabled = true
+path = "/var/log/rspamd-mammoth/audit.jsonl"
+# Privacy-first: raw email bodies are NEVER written to the audit log unless enabled.
+include_subject = false
