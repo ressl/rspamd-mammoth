@@ -160,7 +160,7 @@ If `rspamd-mammoth` saves you from phishing or spam on your mail server, conside
 
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ressl-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ressl)
 
-https://buymeacoffee.com/ressl
+**Robert Ressl** · [ressl.ch](https://ressl.ch) · [@ressl](https://github.com/ressl)
 
 ## License
 
