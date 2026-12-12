@@ -3,9 +3,10 @@
 [![CI](https://github.com/ressl/rspamd-mammoth/actions/workflows/ci.yml/badge.svg)](https://github.com/ressl/rspamd-mammoth/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-unsafe%20forbidden-orange.svg)](#architecture)
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-ffdd00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ressl)
 
-**High-performance Rust sidecar (`~5 MiB` RAM, `#![forbid(unsafe_code)]`) + thin Rspamd Lua postfilter for multi-signal email spam, phishing, BEC, and prompt-injection detection powered by System-1 decision models ([`baselabs/mammoth-1`](https://huggingface.co/baselabs/mammoth-1) / TypeSafe SystemOne `/v1/systemone`).**
+A Lua postfilter combines Rspamd’s authentication checks with model predictions to help distinguish spam, phishing, business email compromise and prompt injection.
+
+The Rust sidecar uses about 5 MiB of RAM and calls [Mammoth-1](https://huggingface.co/baselabs/mammoth-1) through the TypeSafe SystemOne `/v1/systemone` endpoint.
 
 ---
 
