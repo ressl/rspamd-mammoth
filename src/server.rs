@@ -79,15 +79,15 @@ impl AppState {
                         UpstreamError::InvalidPayload("server shutting down".into())
                     })?;
 
-                    if self.breaker.allow() {
+                    if let Some(call) = self.breaker.try_acquire() {
                         match self.mammoth.classify(&state_json).await {
                             Ok(res) => {
-                                self.breaker.record_success();
+                                call.record_success();
                                 self.metrics.record_mammoth_ok();
                                 return Ok(res);
                             }
                             Err(err) => {
-                                self.breaker.record_failure();
+                                call.record_failure();
                                 self.metrics.record_mammoth_err();
                                 warn!(error = %err, "mammoth upstream call failed");
                                 if !self.fallback.is_enabled() {
@@ -124,11 +124,18 @@ impl AppState {
                 self.metrics.record_error();
                 return Err((StatusCode::BAD_GATEWAY, err.to_string()));
             }
+            Err(FlightError::LeaderFailed) => {
+                self.metrics.record_error();
+                return Err((
+                    StatusCode::BAD_GATEWAY,
+                    "coalesced upstream request failed".into(),
+                ));
+            }
             Err(FlightError::LeaderAborted) => {
                 self.metrics.record_error();
                 return Err((
                     StatusCode::SERVICE_UNAVAILABLE,
-                    "coalesced leader request failed".into(),
+                    "coalesced leader request aborted".into(),
                 ));
             }
         };
@@ -138,48 +145,54 @@ impl AppState {
         }
 
         let decision = evaluate_policy(&signals, &sanitized.obfuscation, &self.config.policy);
+        // Include queue wait time in the response, the audit log and the
+        // histogram. There is no further await before the result is returned.
+        let slot = self.audit.reserve().await.unwrap_or_else(|err| {
+            warn!(error = %err, "could not reserve audit queue capacity");
+            None
+        });
         let latency_ms = started.elapsed().as_millis() as u64;
-        self.metrics.observe_latency_ms(latency_ms);
+        if let Some(slot) = slot {
+            let record = AuditRecord {
+                ts: Utc::now().to_rfc3339(),
+                queue_id: req.queue_id,
+                content_hash: cache_key.clone(),
+                from_domain: sanitized.from_domain,
+                subject: self
+                    .audit
+                    .include_subject()
+                    .then_some(sanitized.clean_subject),
+                shadow_mode: self.config.policy.shadow_mode,
+                cached: lookup_meta.cached,
+                backend,
+                latency_ms,
+                verdict: decision.verdict.clone(),
+                signals: signals.clone(),
+                obfuscation: sanitized.obfuscation.clone(),
+                symbols: decision.symbols.clone(),
+                rspamd_score: req.rspamd_score,
+                existing_gpt_probability: req.existing_gpt_probability,
+            };
+            if let Err(err) = slot.submit(record) {
+                warn!(error = %err, "could not queue audit record");
+            }
+        }
 
         let sym_names: Vec<&str> = decision.symbols.iter().map(|s| s.name.as_str()).collect();
-        self.metrics.record_verdict(&decision.verdict, &sym_names);
-
-        let response = ClassifyResponse {
-            verdict: decision.verdict.clone(),
-            shadow_mode: self.config.policy.shadow_mode,
-            cached: lookup_meta.cached,
-            backend,
-            latency_ms,
-            content_hash: cache_key.clone(),
-            signals: signals.clone(),
-            obfuscation: sanitized.obfuscation.clone(),
-            symbols: decision.symbols.clone(),
-            summary: decision.summary,
-        };
-
-        self.audit.log(AuditRecord {
-            ts: Utc::now().to_rfc3339(),
-            queue_id: req.queue_id.clone(),
-            content_hash: cache_key,
-            from_domain: sanitized.from_domain,
-            subject: if self.audit.include_subject() {
-                Some(sanitized.clean_subject)
-            } else {
-                None
-            },
-            shadow_mode: self.config.policy.shadow_mode,
-            cached: lookup_meta.cached,
-            backend,
-            latency_ms,
+        self.metrics
+            .record_classification(latency_ms, &decision.verdict, &sym_names);
+        Ok(ClassifyResponse {
             verdict: decision.verdict,
+            shadow_mode: self.config.policy.shadow_mode,
+            cached: lookup_meta.cached,
+            backend,
+            latency_ms,
+            content_hash: cache_key,
             signals,
             obfuscation: sanitized.obfuscation,
             symbols: decision.symbols,
-            rspamd_score: req.rspamd_score,
-            existing_gpt_probability: req.existing_gpt_probability,
-        });
-
-        Ok(response)
+            summary: decision.summary,
+        })
     }
 }
 
@@ -294,13 +307,16 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 pub async fn serve(state: Arc<AppState>) -> Result<(), Box<dyn std::error::Error>> {
     let bind = state.config.server.bind.clone();
     let shadow = state.config.policy.shadow_mode;
+    let audit = state.audit.clone();
     let router = build_router(state);
     let listener = tokio::net::TcpListener::bind(&bind).await?;
     info!(bind = %bind, shadow_mode = shadow, "rspamd-mammoth listening");
 
-    axum::serve(listener, router)
+    let result = axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_signal())
-        .await?;
+        .await;
+    audit.flush().await?;
+    result?;
     Ok(())
 }
 

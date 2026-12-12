@@ -1,109 +1,111 @@
 use crate::circuit_breaker::BreakerState;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 const LATENCY_BUCKETS_MS: [u64; 8] = [25, 100, 250, 500, 1000, 2000, 4000, 8000];
 
-pub struct Metrics {
-    requests_total: AtomicU64,
-    requests_errors: AtomicU64,
-    cache_hits: AtomicU64,
-    cache_coalesced: AtomicU64,
-    upstream_mammoth_ok: AtomicU64,
-    upstream_mammoth_err: AtomicU64,
-    upstream_fallback_ok: AtomicU64,
-    upstream_fallback_err: AtomicU64,
-    circuit_open_skips: AtomicU64,
-    latency_buckets: [AtomicU64; 9], // 8 bounds + +Inf
-    latency_sum_ms: AtomicU64,
-    verdicts: Mutex<BTreeMap<String, u64>>,
-    symbols: Mutex<BTreeMap<String, u64>>,
+#[derive(Clone, Default)]
+struct Snapshot {
+    requests_total: u64,
+    requests_errors: u64,
+    cache_hits: u64,
+    cache_coalesced: u64,
+    upstream_mammoth_ok: u64,
+    upstream_mammoth_err: u64,
+    upstream_fallback_ok: u64,
+    upstream_fallback_err: u64,
+    circuit_open_skips: u64,
+    latency_buckets: [u64; LATENCY_BUCKETS_MS.len() + 1],
+    latency_sum_ms: u64,
+    verdicts: BTreeMap<String, u64>,
+    symbols: BTreeMap<String, u64>,
 }
 
-impl Default for Metrics {
-    fn default() -> Self {
-        Self {
-            requests_total: AtomicU64::new(0),
-            requests_errors: AtomicU64::new(0),
-            cache_hits: AtomicU64::new(0),
-            cache_coalesced: AtomicU64::new(0),
-            upstream_mammoth_ok: AtomicU64::new(0),
-            upstream_mammoth_err: AtomicU64::new(0),
-            upstream_fallback_ok: AtomicU64::new(0),
-            upstream_fallback_err: AtomicU64::new(0),
-            circuit_open_skips: AtomicU64::new(0),
-            latency_buckets: std::array::from_fn(|_| AtomicU64::new(0)),
-            latency_sum_ms: AtomicU64::new(0),
-            verdicts: Mutex::new(BTreeMap::new()),
-            symbols: Mutex::new(BTreeMap::new()),
+impl Snapshot {
+    fn observe_latency_ms(&mut self, ms: u64) {
+        self.latency_sum_ms = self.latency_sum_ms.saturating_add(ms);
+        for (i, bound) in LATENCY_BUCKETS_MS.iter().enumerate() {
+            if ms <= *bound {
+                self.latency_buckets[i] += 1;
+            }
+        }
+        self.latency_buckets[LATENCY_BUCKETS_MS.len()] += 1;
+    }
+
+    fn record_verdict(&mut self, verdict: &str, symbol_names: &[&str]) {
+        *self.verdicts.entry(verdict.to_owned()).or_default() += 1;
+        for &name in symbol_names {
+            *self.symbols.entry(name.to_owned()).or_default() += 1;
         }
     }
 }
 
+#[derive(Default)]
+pub struct Metrics {
+    counters: Mutex<Snapshot>,
+}
+
 impl Metrics {
+    fn lock(&self) -> MutexGuard<'_, Snapshot> {
+        self.counters.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn record_request_start(&self) {
-        self.requests_total.fetch_add(1, Ordering::Relaxed);
+        self.lock().requests_total += 1;
     }
 
     pub fn record_error(&self) {
-        self.requests_errors.fetch_add(1, Ordering::Relaxed);
+        self.lock().requests_errors += 1;
     }
 
     pub fn record_cache_hit(&self, coalesced: bool) {
-        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+        let mut counters = self.lock();
+        counters.cache_hits += 1;
         if coalesced {
-            self.cache_coalesced.fetch_add(1, Ordering::Relaxed);
+            counters.cache_coalesced += 1;
         }
     }
 
     pub fn record_mammoth_ok(&self) {
-        self.upstream_mammoth_ok.fetch_add(1, Ordering::Relaxed);
+        self.lock().upstream_mammoth_ok += 1;
     }
 
     pub fn record_mammoth_err(&self) {
-        self.upstream_mammoth_err.fetch_add(1, Ordering::Relaxed);
+        self.lock().upstream_mammoth_err += 1;
     }
 
     pub fn record_fallback_ok(&self) {
-        self.upstream_fallback_ok.fetch_add(1, Ordering::Relaxed);
+        self.lock().upstream_fallback_ok += 1;
     }
 
     pub fn record_fallback_err(&self) {
-        self.upstream_fallback_err.fetch_add(1, Ordering::Relaxed);
+        self.lock().upstream_fallback_err += 1;
     }
 
     pub fn record_circuit_skip(&self) {
-        self.circuit_open_skips.fetch_add(1, Ordering::Relaxed);
+        self.lock().circuit_open_skips += 1;
     }
 
     pub fn observe_latency_ms(&self, ms: u64) {
-        self.latency_sum_ms.fetch_add(ms, Ordering::Relaxed);
-        for (i, bound) in LATENCY_BUCKETS_MS.iter().enumerate() {
-            if ms <= *bound {
-                self.latency_buckets[i].fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        self.latency_buckets[LATENCY_BUCKETS_MS.len()].fetch_add(1, Ordering::Relaxed);
+        self.lock().observe_latency_ms(ms);
     }
 
     pub fn record_verdict(&self, verdict: &str, symbol_names: &[&str]) {
-        {
-            let mut map = self.verdicts.lock().unwrap_or_else(PoisonError::into_inner);
-            *map.entry(verdict.to_string()).or_insert(0) += 1;
-        }
-        {
-            let mut map = self.symbols.lock().unwrap_or_else(PoisonError::into_inner);
-            for sym in symbol_names {
-                *map.entry((*sym).to_string()).or_insert(0) += 1;
-            }
-        }
+        self.lock().record_verdict(verdict, symbol_names);
+    }
+
+    pub(crate) fn record_classification(&self, ms: u64, verdict: &str, symbol_names: &[&str]) {
+        let mut counters = self.lock();
+        counters.observe_latency_ms(ms);
+        counters.record_verdict(verdict, symbol_names);
     }
 
     pub fn render_prometheus(&self, breaker_state: BreakerState, shadow_mode: bool) -> String {
         let mut out = String::with_capacity(2048);
-        let r = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        // Copy the bounded set of counters together. Release the lock before
+        // formatting so a scrape never blocks updates while writing text.
+        let snapshot = self.lock().clone();
 
         let _ = writeln!(
             out,
@@ -113,7 +115,7 @@ impl Metrics {
         let _ = writeln!(
             out,
             "rspamd_mammoth_requests_total {}",
-            r(&self.requests_total)
+            snapshot.requests_total
         );
 
         let _ = writeln!(
@@ -124,42 +126,36 @@ impl Metrics {
         let _ = writeln!(
             out,
             "rspamd_mammoth_errors_total {}",
-            r(&self.requests_errors)
+            snapshot.requests_errors
         );
 
+        let coalesced = snapshot.cache_coalesced;
+        let hits = snapshot.cache_hits;
         let _ = writeln!(out, "# TYPE rspamd_mammoth_cache_hits_total counter");
-        let _ = writeln!(
-            out,
-            "rspamd_mammoth_cache_hits_total {}",
-            r(&self.cache_hits)
-        );
+        let _ = writeln!(out, "rspamd_mammoth_cache_hits_total {hits}");
         let _ = writeln!(out, "# TYPE rspamd_mammoth_cache_coalesced_total counter");
-        let _ = writeln!(
-            out,
-            "rspamd_mammoth_cache_coalesced_total {}",
-            r(&self.cache_coalesced)
-        );
+        let _ = writeln!(out, "rspamd_mammoth_cache_coalesced_total {coalesced}");
 
         let _ = writeln!(out, "# TYPE rspamd_mammoth_upstream_total counter");
         let _ = writeln!(
             out,
             "rspamd_mammoth_upstream_total{{backend=\"mammoth\",status=\"ok\"}} {}",
-            r(&self.upstream_mammoth_ok)
+            snapshot.upstream_mammoth_ok
         );
         let _ = writeln!(
             out,
             "rspamd_mammoth_upstream_total{{backend=\"mammoth\",status=\"error\"}} {}",
-            r(&self.upstream_mammoth_err)
+            snapshot.upstream_mammoth_err
         );
         let _ = writeln!(
             out,
             "rspamd_mammoth_upstream_total{{backend=\"fallback\",status=\"ok\"}} {}",
-            r(&self.upstream_fallback_ok)
+            snapshot.upstream_fallback_ok
         );
         let _ = writeln!(
             out,
             "rspamd_mammoth_upstream_total{{backend=\"fallback\",status=\"error\"}} {}",
-            r(&self.upstream_fallback_err)
+            snapshot.upstream_fallback_err
         );
 
         let _ = writeln!(
@@ -169,7 +165,7 @@ impl Metrics {
         let _ = writeln!(
             out,
             "rspamd_mammoth_circuit_open_skips_total {}",
-            r(&self.circuit_open_skips)
+            snapshot.circuit_open_skips
         );
 
         let _ = writeln!(
@@ -191,19 +187,13 @@ impl Metrics {
         );
 
         let _ = writeln!(out, "# TYPE rspamd_mammoth_verdicts_total counter");
-        {
-            let map = self.verdicts.lock().unwrap_or_else(PoisonError::into_inner);
-            for (k, v) in map.iter() {
-                let _ = writeln!(out, "rspamd_mammoth_verdicts_total{{verdict=\"{k}\"}} {v}");
-            }
+        for (k, v) in &snapshot.verdicts {
+            let _ = writeln!(out, "rspamd_mammoth_verdicts_total{{verdict=\"{k}\"}} {v}");
         }
 
         let _ = writeln!(out, "# TYPE rspamd_mammoth_symbols_total counter");
-        {
-            let map = self.symbols.lock().unwrap_or_else(PoisonError::into_inner);
-            for (k, v) in map.iter() {
-                let _ = writeln!(out, "rspamd_mammoth_symbols_total{{symbol=\"{k}\"}} {v}");
-            }
+        for (k, v) in &snapshot.symbols {
+            let _ = writeln!(out, "rspamd_mammoth_symbols_total{{symbol=\"{k}\"}} {v}");
         }
 
         let _ = writeln!(out, "# TYPE rspamd_mammoth_latency_ms histogram");
@@ -211,18 +201,78 @@ impl Metrics {
             let _ = writeln!(
                 out,
                 "rspamd_mammoth_latency_ms_bucket{{le=\"{bound}\"}} {}",
-                r(&self.latency_buckets[i])
+                snapshot.latency_buckets[i]
             );
         }
-        let inf = r(&self.latency_buckets[LATENCY_BUCKETS_MS.len()]);
+        let inf = snapshot.latency_buckets[LATENCY_BUCKETS_MS.len()];
         let _ = writeln!(out, "rspamd_mammoth_latency_ms_bucket{{le=\"+Inf\"}} {inf}");
         let _ = writeln!(
             out,
             "rspamd_mammoth_latency_ms_sum {}",
-            r(&self.latency_sum_ms)
+            snapshot.latency_sum_ms
         );
         let _ = writeln!(out, "rspamd_mammoth_latency_ms_count {inf}");
 
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(line: &str) -> u64 {
+        line.rsplit_once(' ').unwrap().1.parse().unwrap()
+    }
+
+    #[test]
+    fn concurrent_scrapes_see_consistent_histogram_and_cache_counts() {
+        let metrics = Metrics::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..10_000 {
+                    metrics.record_request_start();
+                    metrics.record_cache_hit(true);
+                    metrics.record_classification(20, "ham", &["EXAMPLE"]);
+                }
+            });
+            for _ in 0..200 {
+                let text = metrics.render_prometheus(BreakerState::Closed, true);
+                let read =
+                    |name: &str| sample(text.lines().find(|line| line.starts_with(name)).unwrap());
+                let count = read("rspamd_mammoth_latency_ms_count ");
+                assert!(
+                    read("rspamd_mammoth_requests_total ")
+                        >= read("rspamd_mammoth_cache_hits_total ")
+                );
+                assert!(read("rspamd_mammoth_cache_hits_total ") >= count);
+                if count > 0 {
+                    assert_eq!(
+                        read("rspamd_mammoth_verdicts_total{verdict=\"ham\"} "),
+                        count
+                    );
+                    assert_eq!(
+                        read("rspamd_mammoth_symbols_total{symbol=\"EXAMPLE\"} "),
+                        count
+                    );
+                }
+                let buckets: Vec<_> = text
+                    .lines()
+                    .filter(|line| line.starts_with("rspamd_mammoth_latency_ms_bucket{"))
+                    .map(sample)
+                    .collect();
+                assert_eq!(buckets, vec![count; LATENCY_BUCKETS_MS.len() + 1]);
+                assert_eq!(read("rspamd_mammoth_latency_ms_sum "), count * 20);
+                assert_eq!(
+                    read("rspamd_mammoth_cache_hits_total "),
+                    read("rspamd_mammoth_cache_coalesced_total ")
+                );
+            }
+        });
+        metrics.record_request_start();
+        metrics.record_cache_hit(false);
+        let text = metrics.render_prometheus(BreakerState::Closed, true);
+        assert!(text.contains("rspamd_mammoth_cache_hits_total 10001\n"));
+        assert!(text.contains("rspamd_mammoth_cache_coalesced_total 10000\n"));
     }
 }

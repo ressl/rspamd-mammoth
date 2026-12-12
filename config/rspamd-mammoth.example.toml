@@ -22,6 +22,7 @@ api_key_env = "MAMMOTH_API_KEY"
 
 # Optional fallback to any OpenAI-compatible chat endpoint (e.g. Ollama, vLLM, OpenAI)
 # when Mammoth-1 is unavailable or its circuit breaker is open.
+# Enabling the fallback requires a non-empty key via api_key_file or api_key_env.
 [fallback]
 enabled = false
 url = "https://api.openai.com/v1/chat/completions"

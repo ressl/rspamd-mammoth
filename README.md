@@ -31,6 +31,8 @@ Rspamd's built-in `gpt` module calls a generative chat LLM and squeezes everythi
 | `MAMMOTH_UNCERTAIN` | gray zone | `0.35..0.65` | `0.0` | Audit/calibration marker for borderline messages |
 | `MAMMOTH_ERROR` | fail-open | — | `0.0` | Recorded if the sidecar times out or is unreachable (mail is never blocked) |
 
+If the model selects `newsletter` without returning a probability, the symbol option contains only `cat=newsletter`. The numeric `probability` field stays at `0.0` for compatibility with existing audit readers. An explicitly measured zero also includes `p=0.00` in the option.
+
 ---
 
 ## Architecture
@@ -77,18 +79,29 @@ docker build -t rspamd-mammoth:local .
 ```
 
 ### 2. Configure the Sidecar (Starts Safely in Shadow Mode)
-```bash
-mkdir -p ./data/conf/rspamd-mammoth ./data/logs/rspamd-mammoth
-cp config/rspamd-mammoth.example.toml ./data/conf/rspamd-mammoth/config.toml
-# Edit config.toml and point [mammoth].url to your /v1/systemone server.
+Start in the cloned repository. Set the Mailcow path below to the directory that contains your Compose file. The example enables audit logging, so the container user needs a writable log directory even when the model runs without an API key.
 
-# Optional: if your Mammoth endpoint requires a Bearer API key:
-# Put the raw key on a single line and restrict ownership to distroless UID 65532:
-sudo chown 65532:65532 ./data/conf/rspamd-mammoth/mammoth.key ./data/logs/rspamd-mammoth
+```bash
+repo="$PWD"
+cd /opt/mailcow-dockerized
+mkdir -p ./data/conf/rspamd-mammoth
+sudo install -d -m 0750 -o 65532 -g 65532 ./data/logs/rspamd-mammoth
+cp "$repo/config/rspamd-mammoth.example.toml" ./data/conf/rspamd-mammoth/config.toml
+# Edit config.toml and point [mammoth].url to your /v1/systemone server.
+```
+
+For an existing audit log, ensure UID 65532 can read and append to `audit.jsonl`. During normal shutdown the service drains its audit queue. The `classify` CLI also waits for queued writes before exiting.
+
+If Mammoth needs a Bearer API key, put it on a single line in `mammoth.key`, enable its mount in the Compose example and set its permissions.
+
+```bash
+sudo chown 65532:65532 ./data/conf/rspamd-mammoth/mammoth.key
 sudo chmod 0400 ./data/conf/rspamd-mammoth/mammoth.key
 ```
 
-Add the `rspamd-mammoth` service from [`deploy/mailcow/docker-compose.mammoth.yml`](deploy/mailcow/docker-compose.mammoth.yml) to your `docker-compose.override.yml` and start it:
+An enabled fallback requires a non-empty key. Follow the same steps for `fallback.key` or provide `FALLBACK_API_KEY` in the container environment. Offline replay does not need either key.
+
+Add the `rspamd-mammoth` service from [`deploy/mailcow/docker-compose.mammoth.yml`](deploy/mailcow/docker-compose.mammoth.yml) to your `docker-compose.override.yml`, set the build context to the cloned repository and start the service.
 ```bash
 docker compose up -d --no-deps rspamd-mammoth
 ```
@@ -139,7 +152,7 @@ rspamd-mammoth replay --config config.toml --audit-log a.jsonl # Offline thresho
 | :--- | :---: | :--- |
 | `/v1/classify` | `POST` | Classify an email payload (`ClassifyRequest` JSON -> `ClassifyResponse` JSON) |
 | `/healthz` | `GET` | Liveness status, shadow mode flag, circuit-breaker state |
-| `/readyz` | `GET` | Readiness (`503` if circuit breaker is open and no fallback is configured) |
+| `/readyz` | `GET` | Readiness (`503` if the circuit breaker is open and no usable fallback is available) |
 | `/metrics` | `GET` | Prometheus text exposition (requests, verdicts, symbols, cache hits/coalesced, latency histogram, breaker state) |
 
 ---
@@ -148,8 +161,9 @@ rspamd-mammoth replay --config config.toml --audit-log a.jsonl # Offline thresho
 
 ```bash
 cargo fmt --all
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+lua tests/lua_postfilter.lua
 ```
 
 ---

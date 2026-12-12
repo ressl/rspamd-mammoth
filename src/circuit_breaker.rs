@@ -22,7 +22,35 @@ struct Inner {
     state: BreakerState,
     consecutive_failures: u32,
     opened_at: Option<Instant>,
-    half_open_in_flight: bool,
+    generation: u64,
+}
+
+/// One admitted call. Dropping an unfinished probe restarts the cooldown.
+#[must_use]
+pub struct CallPermit<'a> {
+    breaker: &'a CircuitBreaker,
+    generation: u64,
+    probe: bool,
+}
+
+impl CallPermit<'_> {
+    pub fn record_success(mut self) {
+        self.probe = false;
+        self.breaker.finish(self.generation, true);
+    }
+
+    pub fn record_failure(mut self) {
+        self.probe = false;
+        self.breaker.finish(self.generation, false);
+    }
+}
+
+impl Drop for CallPermit<'_> {
+    fn drop(&mut self) {
+        if self.probe {
+            self.breaker.finish(self.generation, false);
+        }
+    }
 }
 
 /// Simple, deterministic Closed -> Open -> HalfOpen circuit breaker.
@@ -41,54 +69,51 @@ impl CircuitBreaker {
                 state: BreakerState::Closed,
                 consecutive_failures: 0,
                 opened_at: None,
-                half_open_in_flight: false,
+                generation: 0,
             }),
         }
     }
 
-    /// Returns `true` if a call is permitted right now.
-    pub fn allow(&self) -> bool {
+    /// Reserve a call without holding a lock across the upstream request.
+    pub fn try_acquire(&self) -> Option<CallPermit<'_>> {
         let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        match inner.state {
-            BreakerState::Closed => true,
-            BreakerState::Open => {
+        let probe = match inner.state {
+            BreakerState::Closed => false,
+            BreakerState::Open
                 if inner
                     .opened_at
-                    .is_some_and(|t| t.elapsed() >= self.cooldown)
-                {
-                    inner.state = BreakerState::HalfOpen;
-                    inner.half_open_in_flight = true;
-                    true
-                } else {
-                    false
-                }
+                    .is_some_and(|t| t.elapsed() >= self.cooldown) =>
+            {
+                inner.state = BreakerState::HalfOpen;
+                true
             }
-            BreakerState::HalfOpen => {
-                if !inner.half_open_in_flight {
-                    inner.half_open_in_flight = true;
-                    true
-                } else {
-                    false
-                }
-            }
+            BreakerState::Open | BreakerState::HalfOpen => return None,
+        };
+        Some(CallPermit {
+            breaker: self,
+            generation: inner.generation,
+            probe,
+        })
+    }
+
+    fn finish(&self, generation: u64, success: bool) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if generation != inner.generation {
+            return;
         }
-    }
+        if success {
+            inner.state = BreakerState::Closed;
+            inner.consecutive_failures = 0;
+            inner.opened_at = None;
+            return;
+        }
 
-    pub fn record_success(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        inner.state = BreakerState::Closed;
-        inner.consecutive_failures = 0;
-        inner.opened_at = None;
-        inner.half_open_in_flight = false;
-    }
-
-    pub fn record_failure(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         inner.consecutive_failures = inner.consecutive_failures.saturating_add(1);
-        inner.half_open_in_flight = false;
         if inner.state == BreakerState::HalfOpen
             || inner.consecutive_failures >= self.failure_threshold
         {
+            // Every outstanding permit from the old closed period is now stale.
+            inner.generation = inner.generation.wrapping_add(1);
             inner.state = BreakerState::Open;
             inner.opened_at = Some(Instant::now());
         }
@@ -106,20 +131,50 @@ mod tests {
 
     #[test]
     fn opens_after_threshold_and_recovers_after_cooldown() {
-        let cb = CircuitBreaker::new(2, Duration::from_millis(20));
-        assert!(cb.allow());
-        cb.record_failure();
+        let mut cb = CircuitBreaker::new(2, Duration::from_secs(60));
+        cb.try_acquire().unwrap().record_failure();
         assert_eq!(cb.state(), BreakerState::Closed);
-        cb.record_failure();
+        cb.try_acquire().unwrap().record_failure();
         assert_eq!(cb.state(), BreakerState::Open);
-        assert!(!cb.allow());
+        assert!(cb.try_acquire().is_none());
 
-        std::thread::sleep(Duration::from_millis(30));
-        assert!(cb.allow());
+        cb.cooldown = Duration::ZERO;
+        let probe = cb.try_acquire().unwrap();
         assert_eq!(cb.state(), BreakerState::HalfOpen);
-        assert!(!cb.allow(), "only one probe allowed in half-open");
-        cb.record_success();
+        assert!(cb.try_acquire().is_none());
+        probe.record_success();
         assert_eq!(cb.state(), BreakerState::Closed);
-        assert!(cb.allow());
+        assert!(cb.try_acquire().is_some());
+    }
+
+    #[test]
+    fn cancelled_probe_allows_a_later_retry() {
+        let cb = CircuitBreaker::new(1, Duration::ZERO);
+        drop(cb.try_acquire().unwrap());
+        assert_eq!(cb.state(), BreakerState::Closed);
+        cb.try_acquire().unwrap().record_failure();
+        let probe = cb.try_acquire().unwrap();
+        assert_eq!(cb.state(), BreakerState::HalfOpen);
+        drop(probe);
+        assert_eq!(cb.state(), BreakerState::Open);
+        cb.try_acquire().unwrap().record_success();
+        assert_eq!(cb.state(), BreakerState::Closed);
+    }
+
+    #[test]
+    fn stale_calls_cannot_change_a_later_probe_or_its_result() {
+        let cb = CircuitBreaker::new(1, Duration::ZERO);
+        let old_success = cb.try_acquire().unwrap();
+        let old_failure = cb.try_acquire().unwrap();
+        let last = cb.try_acquire().unwrap();
+        cb.try_acquire().unwrap().record_failure();
+        let probe = cb.try_acquire().unwrap();
+        old_success.record_success();
+        old_failure.record_failure();
+        assert_eq!(cb.state(), BreakerState::HalfOpen);
+        assert!(cb.try_acquire().is_none());
+        probe.record_success();
+        last.record_failure();
+        assert_eq!(cb.state(), BreakerState::Closed);
     }
 }

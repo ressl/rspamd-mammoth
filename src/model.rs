@@ -91,6 +91,7 @@ pub struct SymbolHit {
     /// What the score *would* be if active mode were enabled (great for shadow analytics).
     pub active_score: f64,
     /// Calibrated probability `[0.0, 1.0]` that triggered this symbol.
+    /// Category-only newsletters use 0.0 and omit the p option if no value was supplied.
     pub probability: f64,
     /// Compact option string shown inside Rspamd history, e.g. `"p=0.94;cat=phishing"`.
     pub option: String,

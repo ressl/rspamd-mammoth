@@ -5,6 +5,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use http_body_util::BodyExt;
 use rspamd_mammoth::audit::replay_audit_log;
+use rspamd_mammoth::circuit_breaker::BreakerState;
 use rspamd_mammoth::config::{AppConfig, ResolvedSecrets};
 use rspamd_mammoth::model::{BackendSource, ClassifyRequest, ClassifyResponse, ServerEvidence};
 use rspamd_mammoth::policy::{
@@ -12,6 +13,8 @@ use rspamd_mammoth::policy::{
 };
 use rspamd_mammoth::server::{build_router, AppState};
 use serde_json::{json, Value};
+use std::fs;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tempfile::NamedTempFile;
@@ -22,6 +25,8 @@ struct MockUpstream {
     mammoth_calls: AtomicUsize,
     fallback_calls: AtomicUsize,
     fail_mammoth: AtomicBool,
+    stall_mammoth: AtomicBool,
+    partial_fallback: AtomicBool,
 }
 
 async fn spawn_mock_upstream() -> (String, Arc<MockUpstream>) {
@@ -32,6 +37,9 @@ async fn spawn_mock_upstream() -> (String, Arc<MockUpstream>) {
             post(
                 |AxumState(m): AxumState<Arc<MockUpstream>>, Json(body): Json<Value>| async move {
                     m.mammoth_calls.fetch_add(1, Ordering::SeqCst);
+                    if m.stall_mammoth.load(Ordering::SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
                     if m.fail_mammoth.load(Ordering::SeqCst) {
                         return (
                             StatusCode::INTERNAL_SERVER_ERROR,
@@ -75,14 +83,18 @@ async fn spawn_mock_upstream() -> (String, Arc<MockUpstream>) {
             "/v1/chat/completions",
             post(|AxumState(m): AxumState<Arc<MockUpstream>>| async move {
                 m.fallback_calls.fetch_add(1, Ordering::SeqCst);
-                let content = json!({
-                    "phishing": 0.91,
-                    "scam_bec": 0.15,
-                    "spam_bulk": 0.70,
-                    "prompt_injection": 0.02,
-                    "legit_transactional": 0.03,
-                    "category": "phishing"
-                })
+                let content = if m.partial_fallback.load(Ordering::SeqCst) {
+                    json!({"category": "newsletter", "spam_bulk": 0.05})
+                } else {
+                    json!({
+                        "phishing": 0.91,
+                        "scam_bec": 0.15,
+                        "spam_bulk": 0.70,
+                        "prompt_injection": 0.02,
+                        "legit_transactional": 0.03,
+                        "category": "phishing"
+                    })
+                }
                 .to_string();
                 (
                     StatusCode::OK,
@@ -128,6 +140,70 @@ fn sample_phishing_req() -> ClassifyRequest {
 }
 
 #[tokio::test]
+async fn classify_cli_waits_for_audit_and_replay_works_without_model_keys() {
+    let (base_url, mock) = spawn_mock_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let mut cfg = AppConfig::default();
+    cfg.mammoth.url = format!("{base_url}/v1/systemone");
+    cfg.mammoth.api_key_file = Some("missing-primary.key".into());
+    cfg.fallback.api_key_file = Some("missing-fallback.key".into());
+    cfg.audit.enabled = true;
+    cfg.audit.path = "logs/audit.jsonl".into();
+    fs::write(&config, toml::to_string(&cfg).unwrap()).unwrap();
+    fs::write(
+        dir.path().join("input.json"),
+        serde_json::to_vec(&sample_phishing_req()).unwrap(),
+    )
+    .unwrap();
+
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rspamd-mammoth"));
+        cmd.env_clear().current_dir(dir.path()).args(args);
+        tokio::task::spawn_blocking(move || cmd.output().unwrap())
+    };
+    let classify = ["classify", "-c", "config.toml", "-i", "input.json"];
+    let output = run(&classify).await.unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: ClassifyResponse = serde_json::from_slice(&output.stdout).unwrap();
+    let path = dir.path().join(&cfg.audit.path);
+    let record: rspamd_mammoth::model::AuditRecord =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(record.content_hash, response.content_hash);
+    assert_eq!(record.queue_id.as_deref(), Some("Q-PHISH-1"));
+
+    // The log directory itself cannot be opened as an appendable file.
+    cfg.audit.path = "logs".into();
+    fs::write(&config, toml::to_string(&cfg).unwrap()).unwrap();
+    let failed = run(&classify).await.unwrap();
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    assert_eq!(mock.mammoth_calls.load(Ordering::SeqCst), 2);
+
+    cfg.fallback.enabled = true;
+    fs::write(&config, toml::to_string(&cfg).unwrap()).unwrap();
+    let check = run(&["check-config", "-c", "config.toml"]).await.unwrap();
+    assert!(!check.status.success());
+    assert!(String::from_utf8_lossy(&check.stderr).contains("fallback.enabled"));
+    let replay = run(&[
+        "replay",
+        "-c",
+        "config.toml",
+        "--audit-log",
+        "logs/audit.jsonl",
+    ])
+    .await
+    .unwrap();
+    assert!(replay.status.success());
+    assert!(String::from_utf8_lossy(&replay.stdout).contains("1 records, 0 parse errors"));
+    assert_eq!(mock.mammoth_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn end_to_end_shadow_mode_caching_auth_metrics_and_replay() {
     let (base_url, mock) = spawn_mock_upstream().await;
     let audit_file = NamedTempFile::new().unwrap();
@@ -145,6 +221,7 @@ async fn end_to_end_shadow_mode_caching_auth_metrics_and_replay() {
     };
 
     let state = AppState::build(cfg.clone(), secrets).unwrap();
+    let audit = state.audit.clone();
     let router = build_router(state);
 
     // 1. Unauthorized without token
@@ -283,8 +360,8 @@ async fn end_to_end_shadow_mode_caching_auth_metrics_and_replay() {
     assert!(metrics_txt.contains("rspamd_mammoth_cache_hits_total 1"));
     assert!(metrics_txt.contains("rspamd_mammoth_shadow_mode 1"));
 
-    // 6. Wait briefly for async audit writer, then verify offline replay CLI engine
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    // 6. Read only after all submitted records have been written.
+    audit.flush().await.unwrap();
     let replay = replay_audit_log(audit_file.path(), &cfg.policy).unwrap();
     assert_eq!(replay.total_records, 3);
     assert_eq!(replay.parse_errors, 0);
@@ -342,6 +419,105 @@ async fn circuit_breaker_opens_and_fails_over_to_fallback_llm() {
     // Breaker opened after 2 mammoth failures -> 3rd call skipped mammoth directly!
     assert_eq!(mock.mammoth_calls.load(Ordering::SeqCst), 2);
     assert_eq!(mock.fallback_calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn readiness_requires_a_usable_fallback_when_primary_is_open() {
+    for (enabled, key, expected) in [
+        (false, Some("k"), StatusCode::SERVICE_UNAVAILABLE),
+        (true, None, StatusCode::SERVICE_UNAVAILABLE),
+        (true, Some(" "), StatusCode::SERVICE_UNAVAILABLE),
+        (true, Some("k"), StatusCode::OK),
+    ] {
+        let mut cfg = AppConfig::default();
+        cfg.fallback.enabled = enabled;
+        cfg.circuit_breaker.failure_threshold = 1;
+        let secrets = ResolvedSecrets {
+            fallback_api_key: key.map(str::to_owned),
+            ..Default::default()
+        };
+        let state = AppState::build(cfg, secrets).unwrap();
+        state.breaker.try_acquire().unwrap().record_failure();
+        let resp = build_router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), expected);
+    }
+}
+
+#[tokio::test]
+async fn incomplete_fallback_is_neither_cached_nor_audited() {
+    let (base_url, mock) = spawn_mock_upstream().await;
+    mock.fail_mammoth.store(true, Ordering::SeqCst);
+    mock.partial_fallback.store(true, Ordering::SeqCst);
+    let audit_file = NamedTempFile::new().unwrap();
+    let mut cfg = AppConfig::default();
+    cfg.mammoth.url = format!("{base_url}/v1/systemone");
+    cfg.fallback.enabled = true;
+    cfg.fallback.url = format!("{base_url}/v1/chat/completions");
+    cfg.audit.enabled = true;
+    cfg.audit.path = audit_file.path().to_owned();
+    let state = AppState::build(
+        cfg,
+        ResolvedSecrets {
+            fallback_api_key: Some("k".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (first, follower) = tokio::join!(
+        biased;
+        state.classify_request(sample_phishing_req()),
+        state.classify_request(sample_phishing_req())
+    );
+    assert_eq!(first.unwrap_err().0, StatusCode::BAD_GATEWAY);
+    assert_eq!(follower.unwrap_err().0, StatusCode::BAD_GATEWAY);
+    assert_eq!(mock.fallback_calls.load(Ordering::SeqCst), 1);
+    mock.partial_fallback.store(false, Ordering::SeqCst);
+    let retry = state.classify_request(sample_phishing_req()).await.unwrap();
+    assert_eq!(retry.backend, BackendSource::FallbackLlm);
+    assert!(!retry.cached);
+    assert_eq!(mock.fallback_calls.load(Ordering::SeqCst), 2);
+    state.audit.flush().await.unwrap();
+    let report = replay_audit_log(audit_file.path(), &state.config.policy).unwrap();
+    assert_eq!((report.total_records, report.parse_errors), (1, 0));
+}
+
+#[tokio::test]
+async fn request_timeout_releases_the_half_open_probe() {
+    let (base_url, mock) = spawn_mock_upstream().await;
+    mock.stall_mammoth.store(true, Ordering::SeqCst);
+    let mut cfg = AppConfig::default();
+    cfg.mammoth.url = format!("{base_url}/v1/systemone");
+    cfg.circuit_breaker.failure_threshold = 1;
+    cfg.circuit_breaker.cooldown_secs = 0;
+    cfg.server.request_timeout_ms = 100;
+    let state = AppState::build(cfg, ResolvedSecrets::default()).unwrap();
+    state.breaker.try_acquire().unwrap().record_failure();
+    let resp = build_router(Arc::clone(&state))
+        .oneshot(
+            Request::post("/v1/classify")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&sample_phishing_req()).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(state.breaker.state(), BreakerState::Open);
+
+    mock.stall_mammoth.store(false, Ordering::SeqCst);
+    let retry = state.classify_request(sample_phishing_req()).await.unwrap();
+    assert_eq!(retry.backend, BackendSource::Mammoth);
+    assert_eq!(state.breaker.state(), BreakerState::Closed);
 }
 
 #[tokio::test]

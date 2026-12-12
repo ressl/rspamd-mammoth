@@ -64,6 +64,7 @@ fn load_config(path: Option<PathBuf>) -> Result<AppConfig, Box<dyn std::error::E
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
@@ -83,13 +84,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Command::Serve { config } => {
             let cfg = load_config(config)?;
-            let secrets = cfg.resolve_secrets();
+            let secrets = cfg.checked_secrets()?;
             let state = AppState::build(cfg, secrets)?;
             serve(state).await?;
         }
         Command::CheckConfig { config } => {
             let cfg = AppConfig::load_from_path(&config)?;
-            let secrets = cfg.resolve_secrets();
+            let secrets = cfg.checked_secrets()?;
             println!(
                 "config OK: bind={} url={} shadow_mode={} mammoth_key={} fallback_enabled={} fallback_key={}",
                 cfg.server.bind,
@@ -102,11 +103,13 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::Classify { config, input } => {
             let cfg = load_config(config)?;
-            let secrets = cfg.resolve_secrets();
+            let secrets = cfg.checked_secrets()?;
             let state = AppState::build(cfg, secrets)?;
             let raw = fs::read_to_string(&input)?;
             let req: ClassifyRequest = serde_json::from_str(&raw)?;
-            match state.classify_request(req).await {
+            let result = state.classify_request(req).await;
+            state.audit.flush().await?;
+            match result {
                 Ok(resp) => println!("{}", serde_json::to_string_pretty(&resp)?),
                 Err((code, msg)) => return Err(format!("HTTP {code}: {msg}").into()),
             }

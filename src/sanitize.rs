@@ -1,5 +1,6 @@
 use crate::config::SanitizeConfig;
 use crate::model::{ClassifyRequest, ObfuscationTelemetry, ServerEvidence};
+use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -36,9 +37,11 @@ fn has_mixed_confusable_scripts(s: &str) -> bool {
     let mut has_cyrillic_or_greek = false;
     for ch in s.chars() {
         let code = ch as u32;
-        if (0x0041..=0x007A).contains(&code) {
+        if ch.is_ascii_alphabetic() {
             has_latin = true;
-        } else if (0x0400..=0x04FF).contains(&code) || (0x0370..=0x03FF).contains(&code) {
+        } else if ch.is_alphabetic()
+            && ((0x0400..=0x04FF).contains(&code) || (0x0370..=0x03FF).contains(&code))
+        {
             has_cyrillic_or_greek = true;
         }
         if has_latin && has_cyrillic_or_greek {
@@ -85,13 +88,34 @@ fn clean_text(input: &str, max_chars: usize, tel: &mut ObfuscationTelemetry) -> 
     out.trim().to_string()
 }
 
-fn clean_dns_label(raw: &str) -> String {
-    raw.trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
-        .take(96)
-        .collect()
+fn clean_domain(raw: &str) -> Option<String> {
+    let ascii = Uts46::new()
+        .to_ascii(
+            raw.trim().as_bytes(),
+            AsciiDenyList::STD3,
+            Hyphens::Allow,
+            DnsLength::VerifyAllowRootDot,
+        )
+        .ok()?;
+    let domain = ascii.strip_suffix('.').unwrap_or(&ascii);
+    // Enforce the existing budget on a complete name. A truncated name
+    // could denote a different domain.
+    (!domain.is_empty() && domain.len() <= 96).then(|| domain.to_owned())
+}
+
+// Prefer the MIME parser's evidence. For simple addresses without evidence,
+// extract the domain before the display text is shortened for the model.
+fn address_domain(from: &str) -> Option<String> {
+    let from = from.trim();
+    let address = match from.rsplit_once('<') {
+        Some((_, address)) => address.strip_suffix('>')?,
+        None => from,
+    };
+    let (local, domain) = address.rsplit_once('@')?;
+    if local.trim().is_empty() {
+        return None;
+    }
+    clean_domain(domain)
 }
 
 fn clean_extension(raw: &str) -> String {
@@ -105,8 +129,7 @@ fn clean_extension(raw: &str) -> String {
 }
 
 fn clean_evidence(ev: &ServerEvidence) -> ServerEvidence {
-    let clean_opt =
-        |v: &Option<String>| v.as_deref().map(clean_dns_label).filter(|s| !s.is_empty());
+    let clean_opt = |v: &Option<String>| v.as_deref().and_then(clean_domain);
     let clean_status = |v: &Option<String>| {
         v.as_deref()
             .map(|s| {
@@ -130,8 +153,7 @@ fn clean_evidence(ev: &ServerEvidence) -> ServerEvidence {
         dkim_domains: ev
             .dkim_domains
             .iter()
-            .map(|d| clean_dns_label(d))
-            .filter(|d| !d.is_empty())
+            .filter_map(|d| clean_domain(d))
             .take(8)
             .collect(),
         flags: ev
@@ -162,8 +184,7 @@ pub fn sanitize_request(req: &ClassifyRequest, cfg: &SanitizeConfig) -> Sanitize
     let url_domains: Vec<String> = req
         .url_domains
         .iter()
-        .map(|d| clean_dns_label(d))
-        .filter(|d| !d.is_empty())
+        .filter_map(|d| clean_domain(d))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .take(cfg.max_url_domains)
@@ -180,13 +201,10 @@ pub fn sanitize_request(req: &ClassifyRequest, cfg: &SanitizeConfig) -> Sanitize
         .collect();
 
     let evidence = clean_evidence(&req.server_evidence);
-    let from_domain = evidence.from_domain.clone().or_else(|| {
-        clean_from
-            .rsplit('@')
-            .next()
-            .map(|s| clean_dns_label(s.trim_end_matches('>')))
-            .filter(|s| !s.is_empty())
-    });
+    let from_domain = evidence
+        .from_domain
+        .clone()
+        .or_else(|| address_domain(&req.from));
 
     let state_json = json!({
         "role": "inbound_email_security_classifier",
@@ -226,6 +244,64 @@ pub fn sanitize_request(req: &ClassifyRequest, cfg: &SanitizeConfig) -> Sanitize
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn punctuation_alone_does_not_mix_scripts() {
+        for subject in ["[Отчёт]", "Αθήνα_2026", "Отчёт\\2026", "A\u{037E}"] {
+            assert!(!has_mixed_confusable_scripts(subject), "{subject}");
+        }
+        assert!(has_mixed_confusable_scripts("AБ"));
+        assert!(has_mixed_confusable_scripts("ΑB"));
+    }
+
+    #[test]
+    fn international_domains_are_preserved_across_all_fields() {
+        let req: ClassifyRequest = serde_json::from_value(json!({
+            "from": "billing@example.org",
+            "url_domains": ["BÜCHER.example.", "xn--bcher-kva.example", "bcher.example"],
+            "server_evidence": {
+                "from_domain": "bücher.example",
+                "reply_to_domain": "bücher.example",
+                "envelope_domain": "bücher.example",
+                "dkim_domains": ["bücher.example"]
+            }
+        }))
+        .unwrap();
+        let clean = sanitize_request(&req, &SanitizeConfig::default());
+        let idn = "xn--bcher-kva.example";
+        assert_eq!(clean.from_domain.as_deref(), Some(idn));
+        let ev = &clean.state_json["server_evidence"];
+        for key in ["from_domain", "reply_to_domain", "envelope_domain"] {
+            assert_eq!(ev[key], idn);
+        }
+        assert_eq!(ev["dkim_domains"], json!([idn]));
+        assert_eq!(
+            clean.state_json["untrusted_email"]["url_domains"],
+            json!(["bcher.example", idn])
+        );
+        assert!(clean_domain("example.org/path").is_none());
+        assert!(clean_domain(&format!("{}.{}.example", "a".repeat(50), "b".repeat(50))).is_none());
+    }
+
+    #[test]
+    fn audit_domain_requires_an_address_or_explicit_evidence() {
+        for (from, expected) in [
+            ("Postmaster", None),
+            ("Postmaster@", None),
+            ("<@example.com>", None),
+            ("Alice <alice@example.com", None),
+            ("Alice <alice@example.com>", Some("example.com")),
+            ("info@bücher.example", Some("xn--bcher-kva.example")),
+        ] {
+            let req = serde_json::from_value(json!({"from": from})).unwrap();
+            let clean = sanitize_request(&req, &SanitizeConfig::default());
+            assert_eq!(clean.from_domain.as_deref(), expected);
+        }
+        let from = format!("{} <a@example.org>", "A".repeat(247));
+        let req = serde_json::from_value(json!({"from": from})).unwrap();
+        let clean = sanitize_request(&req, &SanitizeConfig::default());
+        assert_eq!(clean.from_domain.as_deref(), Some("example.org"));
+    }
 
     #[test]
     fn strips_zero_width_and_bidi_and_records_telemetry() {

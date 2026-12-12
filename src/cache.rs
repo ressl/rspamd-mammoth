@@ -17,6 +17,7 @@ pub struct CacheLookupMeta {
 #[derive(Debug)]
 pub enum FlightError<E> {
     Loader(E),
+    LeaderFailed,
     LeaderAborted,
 }
 
@@ -344,7 +345,10 @@ where
                                     },
                                 ));
                             }
-                            Some(FlightOutcome::Failed) | Some(FlightOutcome::Aborted) => {
+                            Some(FlightOutcome::Failed) => {
+                                return Err(FlightError::LeaderFailed);
+                            }
+                            Some(FlightOutcome::Aborted) => {
                                 return Err(FlightError::LeaderAborted);
                             }
                             None => {}
@@ -439,6 +443,25 @@ mod tests {
         assert_eq!(v, 42);
         assert!(meta.cached && !meta.coalesced);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_loader_and_cancelled_loader_have_distinct_outcomes() {
+        let cache = SingleflightCache::new(true, 8, Duration::from_secs(60));
+        let leader = cache.get_or_load("key", || async {
+            tokio::task::yield_now().await;
+            Err::<u64, _>("upstream error")
+        });
+        let follower = cache.get_or_load("key", || async { Ok::<_, &str>(42) });
+        let (first, second) = tokio::join!(biased; leader, follower);
+        assert!(matches!(first, Err(FlightError::Loader("upstream error"))));
+        assert!(matches!(second, Err(FlightError::LeaderFailed)));
+        let (value, meta) = cache
+            .get_or_load("key", || async { Ok::<_, &str>(7) })
+            .await
+            .unwrap();
+        assert_eq!(value, 7);
+        assert!(!meta.cached);
     }
 
     #[tokio::test]

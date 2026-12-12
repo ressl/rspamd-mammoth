@@ -24,8 +24,10 @@ services:
     #   - "mammoth.example.com=10.0.0.10"
     volumes:
       - ./data/conf/rspamd-mammoth/config.toml:/etc/rspamd-mammoth/config.toml:ro
-      - ./data/conf/rspamd-mammoth/mammoth.key:/run/secrets/mammoth_api_key:ro
+      # Uncomment the key mounts for the endpoints that require them.
+      # - ./data/conf/rspamd-mammoth/mammoth.key:/run/secrets/mammoth_api_key:ro
       # - ./data/conf/rspamd-mammoth/fallback.key:/run/secrets/fallback_api_key:ro
+      # Create this directory with UID/GID 65532 before starting the container.
       - ./data/logs/rspamd-mammoth:/var/log/rspamd-mammoth:rw
     tmpfs:
       - /tmp:noexec,nosuid,size=16m

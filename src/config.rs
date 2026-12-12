@@ -359,6 +359,23 @@ impl AppConfig {
                 "policy.uncertain_low must be < policy.uncertain_high".into(),
             ));
         }
+        for (name, weight) in [
+            ("phishing_weight", self.policy.phishing_weight),
+            ("scam_bec_weight", self.policy.scam_bec_weight),
+            ("spam_bulk_weight", self.policy.spam_bulk_weight),
+            (
+                "prompt_injection_weight",
+                self.policy.prompt_injection_weight,
+            ),
+            ("legit_tx_weight", self.policy.legit_tx_weight),
+        ] {
+            // The policy rounds at hundredths before returning a score.
+            if !(weight * 100.0).is_finite() {
+                return Err(ConfigError::Validation(format!(
+                    "policy.{name} must remain finite when rounded to hundredths"
+                )));
+            }
+        }
         if self.policy.legit_tx_weight > 0.0 {
             return Err(ConfigError::Validation(
                 "policy.legit_tx_weight must be <= 0.0 (protective score)".into(),
@@ -382,5 +399,61 @@ impl AppConfig {
                 self.server.auth_token_env.as_deref(),
             ),
         }
+    }
+
+    /// Live commands need a usable fallback when one has been requested.
+    /// Replay only reads local records and does not use either client.
+    pub fn checked_secrets(&self) -> Result<ResolvedSecrets, ConfigError> {
+        let secrets = self.resolve_secrets();
+        if self.fallback.enabled && secrets.fallback_api_key.is_none() {
+            return Err(ConfigError::Validation(
+                "fallback.enabled requires a non-empty fallback API key".into(),
+            ));
+        }
+        Ok(secrets)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_all_weights_before_rounding() {
+        let mut cfg = AppConfig::default();
+        cfg.validate().unwrap();
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1e307] {
+            cfg.policy.legit_tx_weight = value;
+            assert!(cfg.validate().is_err());
+        }
+        for field in [
+            "phishing_weight",
+            "scam_bec_weight",
+            "spam_bulk_weight",
+            "prompt_injection_weight",
+        ] {
+            let cfg: AppConfig = toml::from_str(&format!("[policy]\n{field} = 1.0e307")).unwrap();
+            assert!(cfg.validate().is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn fallback_key_is_required_only_for_enabled_live_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("fallback.key");
+        let mut cfg = AppConfig::default();
+        cfg.fallback.api_key_env = None;
+        cfg.fallback.api_key_file = Some(key.clone());
+        cfg.checked_secrets().unwrap();
+        cfg.fallback.enabled = true;
+        cfg.validate().unwrap();
+        assert!(cfg.checked_secrets().is_err());
+        fs::write(&key, " \n").unwrap();
+        assert!(cfg.checked_secrets().is_err());
+        fs::write(&key, "test-key\n").unwrap();
+        assert_eq!(
+            cfg.checked_secrets().unwrap().fallback_api_key.as_deref(),
+            Some("test-key")
+        );
     }
 }

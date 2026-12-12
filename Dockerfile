@@ -2,12 +2,10 @@
 FROM rust:1-bookworm AS builder
 
 WORKDIR /build
-COPY Cargo.toml ./
-# Pre-warm dependency build layer
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs && cargo build --release && rm -rf src
-
+COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-RUN touch src/main.rs src/lib.rs && cargo build --release --locked 2>/dev/null || cargo build --release
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    cargo build --release --locked
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 

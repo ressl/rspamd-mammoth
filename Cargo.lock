@@ -1089,13 +1089,14 @@ dependencies = [
 
 [[package]]
 name = "rspamd-mammoth"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "chrono",
  "clap",
  "hex",
  "http-body-util",
+ "idna",
  "reqwest",
  "serde",
  "serde_json",

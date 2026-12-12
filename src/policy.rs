@@ -24,8 +24,12 @@ fn round2(v: f64) -> f64 {
 fn scale_weight(base_weight: f64, prob: f64, threshold: f64) -> f64 {
     // Scale gently from 0.70x at threshold up to 1.00x at prob=1.0 so higher
     // calibrated certainty produces proportionally stronger Rspamd scores.
-    let span = (1.0 - threshold).max(0.05);
-    let frac = ((prob - threshold) / span).clamp(0.0, 1.0);
+    let frac = if threshold == 1.0 {
+        // A hit at this threshold is already at full confidence.
+        1.0
+    } else {
+        ((prob - threshold) / (1.0 - threshold)).clamp(0.0, 1.0)
+    };
     round2(base_weight * (0.70 + 0.30 * frac))
 }
 
@@ -33,15 +37,16 @@ fn make_hit(
     name: &str,
     active_score: f64,
     probability: f64,
-    option: String,
+    option: impl FnOnce(f64) -> String,
     shadow_mode: bool,
 ) -> SymbolHit {
+    let probability = round2(probability);
     SymbolHit {
         name: name.to_string(),
         score: if shadow_mode { 0.0 } else { active_score },
         active_score,
-        probability: round2(probability),
-        option,
+        probability,
+        option: option(probability),
     }
 }
 
@@ -52,6 +57,7 @@ pub fn evaluate_policy(
 ) -> PolicyDecision {
     let mut symbols = Vec::new();
     let mut malicious_hit = false;
+    let with_category = |p: f64| format!("p={p:.2};cat={}", signals.category);
 
     if signals.phishing >= cfg.phishing_threshold {
         malicious_hit = true;
@@ -64,7 +70,7 @@ pub fn evaluate_policy(
             SYM_PHISHING,
             w,
             signals.phishing,
-            format!("p={:.2};cat={}", signals.phishing, signals.category),
+            with_category,
             cfg.shadow_mode,
         ));
     }
@@ -80,7 +86,7 @@ pub fn evaluate_policy(
             SYM_SCAM_BEC,
             w,
             signals.scam_bec,
-            format!("p={:.2};cat={}", signals.scam_bec, signals.category),
+            with_category,
             cfg.shadow_mode,
         ));
     }
@@ -96,7 +102,7 @@ pub fn evaluate_policy(
             SYM_SPAM_BULK,
             w,
             signals.spam_bulk,
-            format!("p={:.2};cat={}", signals.spam_bulk, signals.category),
+            with_category,
             cfg.shadow_mode,
         ));
     }
@@ -112,7 +118,7 @@ pub fn evaluate_policy(
             SYM_PROMPT_INJ,
             w,
             signals.prompt_injection,
-            format!("p={:.2}", signals.prompt_injection),
+            |p| format!("p={p:.2}"),
             cfg.shadow_mode,
         ));
     }
@@ -127,10 +133,14 @@ pub fn evaluate_policy(
             SYM_OBFUSCATION,
             active_w,
             1.0,
-            format!(
-                "zw={};bidi={};mix={}",
-                obf.zero_width_chars, obf.bidi_override_chars, obf.mixed_script_in_subject_or_from
-            ),
+            |_| {
+                format!(
+                    "zw={};bidi={};mix={}",
+                    obf.zero_width_chars,
+                    obf.bidi_override_chars,
+                    obf.mixed_script_in_subject_or_from
+                )
+            },
             cfg.shadow_mode,
         ));
     }
@@ -139,19 +149,19 @@ pub fn evaluate_policy(
         .category_probabilities
         .get("newsletter")
         .copied()
-        .unwrap_or(0.0);
+        .map(|p| p.clamp(0.0, 1.0));
     if !malicious_hit
-        && (signals.category == "newsletter" || newsletter_prob >= cfg.newsletter_threshold)
+        && (signals.category == "newsletter"
+            || newsletter_prob.is_some_and(|p| p >= cfg.newsletter_threshold))
     {
         symbols.push(make_hit(
             SYM_NEWSLETTER,
             0.0,
-            newsletter_prob.max(if signals.category == "newsletter" {
-                0.75
-            } else {
-                0.0
-            }),
-            format!("cat=newsletter;p={newsletter_prob:.2}"),
+            newsletter_prob.unwrap_or(0.0),
+            |p| match newsletter_prob {
+                Some(_) => format!("cat=newsletter;p={p:.2}"),
+                None => "cat=newsletter".to_owned(),
+            },
             cfg.shadow_mode,
         ));
     }
@@ -167,10 +177,7 @@ pub fn evaluate_policy(
             SYM_LEGIT_TX,
             w,
             signals.legit_transactional,
-            format!(
-                "p={:.2};cat={}",
-                signals.legit_transactional, signals.category
-            ),
+            with_category,
             cfg.shadow_mode,
         ));
     }
@@ -186,7 +193,7 @@ pub fn evaluate_policy(
             SYM_UNCERTAIN,
             0.0,
             max_malicious,
-            format!("max_mal={max_malicious:.2};cat={}", signals.category),
+            |p| format!("max_mal={p:.2};cat={}", signals.category),
             cfg.shadow_mode,
         ));
     }
@@ -213,11 +220,11 @@ pub fn evaluate_policy(
     let summary = format!(
         "verdict={verdict} cat={} phish={:.2} bec={:.2} spam={:.2} inj={:.2} legit={:.2}{}",
         signals.category,
-        signals.phishing,
-        signals.scam_bec,
-        signals.spam_bulk,
-        signals.prompt_injection,
-        signals.legit_transactional,
+        round2(signals.phishing),
+        round2(signals.scam_bec),
+        round2(signals.spam_bulk),
+        round2(signals.prompt_injection),
+        round2(signals.legit_transactional),
         if cfg.shadow_mode { " [shadow]" } else { "" }
     );
 
@@ -232,6 +239,78 @@ pub fn evaluate_policy(
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn weights_reach_full_strength_even_for_high_thresholds() {
+        for threshold in [0.65, 0.95, 0.99, 1.0] {
+            assert_eq!(scale_weight(10.0, 1.0, threshold), 10.0);
+            assert_eq!(scale_weight(-2.5, 1.0, threshold), -2.5);
+        }
+        assert_eq!(scale_weight(10.0, 0.99, 0.99), 7.0);
+        assert_eq!(scale_weight(10.0, 0.995, 0.99), 8.5);
+    }
+
+    #[test]
+    fn newsletter_reports_only_the_probability_actually_supplied() {
+        let mut signals = SignalScores {
+            phishing: 0.0,
+            scam_bec: 0.0,
+            spam_bulk: 0.0,
+            prompt_injection: 0.0,
+            legit_transactional: 0.0,
+            category: "newsletter".into(),
+            category_probabilities: BTreeMap::new(),
+        };
+        let evaluate = |s: &SignalScores| {
+            evaluate_policy(
+                s,
+                &ObfuscationTelemetry::default(),
+                &PolicyConfig::default(),
+            )
+            .symbols
+            .into_iter()
+            .find(|sym| sym.name == SYM_NEWSLETTER)
+            .unwrap()
+        };
+        let missing = evaluate(&signals);
+        assert_eq!(missing.probability, 0.0);
+        assert_eq!(missing.option, "cat=newsletter");
+        signals
+            .category_probabilities
+            .insert("newsletter".into(), 0.0);
+        assert_eq!(evaluate(&signals).option, "cat=newsletter;p=0.00");
+        signals
+            .category_probabilities
+            .insert("newsletter".into(), 0.72);
+        let measured = evaluate(&signals);
+        assert_eq!(measured.probability, 0.72);
+        assert_eq!(measured.option, "cat=newsletter;p=0.72");
+    }
+
+    #[test]
+    fn display_rounding_agrees_across_fields_without_changing_thresholds() {
+        let signals = SignalScores {
+            phishing: 0.625,
+            scam_bec: 0.0,
+            spam_bulk: 0.0,
+            prompt_injection: 0.0,
+            legit_transactional: 0.0,
+            category: "personal_business".into(),
+            category_probabilities: BTreeMap::new(),
+        };
+        let cfg = PolicyConfig {
+            phishing_threshold: 0.63,
+            ..Default::default()
+        };
+        let decision = evaluate_policy(&signals, &ObfuscationTelemetry::default(), &cfg);
+        assert_eq!(decision.verdict, "uncertain");
+        assert_eq!(decision.symbols[0].probability, 0.63);
+        assert_eq!(
+            decision.symbols[0].option,
+            "max_mal=0.63;cat=personal_business"
+        );
+        assert!(decision.summary.contains("phish=0.63 "));
+    }
 
     #[test]
     fn shadow_mode_zeroes_scores_but_preserves_active_scores() {

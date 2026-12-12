@@ -53,7 +53,8 @@ if cfg.auth_token_file and cfg.auth_token_file ~= "" then
 end
 
 local function clean_dom(s)
-  return (tostring(s or ""):lower():gsub("[^%w%.%-]", "")):sub(1, 96)
+  -- Preserve the whole Unicode name for IDNA conversion in the sidecar.
+  return tostring(s or "")
 end
 
 local function is_watchdog_probe(task)
@@ -167,15 +168,26 @@ local function extract_body(task, max_bytes)
   for _, tp in ipairs(parts) do
     local content = tostring(tp:get_content_oneline() or tp:get_content() or "")
     if #content > 0 then
-      local remaining = max_bytes - total
+      local sep = #chunks > 0 and 1 or 0
+      local remaining = max_bytes - total - sep
       if remaining <= 0 then
         break
       end
       if #content > remaining then
-        content = content:sub(1, remaining)
+        -- Rspamd text parts are UTF-8. If the first omitted byte is a
+        -- continuation, omit the rest of that code point as well.
+        while remaining > 0 do
+          local b = content:byte(remaining + 1)
+          if b < 128 or b >= 192 then break end
+          remaining = remaining - 1
+        end
+        if remaining > 0 then
+          chunks[#chunks + 1] = content:sub(1, remaining)
+        end
+        break
       end
       chunks[#chunks + 1] = content
-      total = total + #content
+      total = total + sep + #content
     end
   end
   return table.concat(chunks, "\n")
@@ -187,8 +199,9 @@ local function extract_url_domains(task)
   local urls = task:get_urls(false) or {}
   for _, u in ipairs(urls) do
     local host = clean_dom(u:get_host())
-    if host ~= "" and not seen[host] then
-      seen[host] = true
+    local key = host:lower()
+    if host ~= "" and not seen[key] then
+      seen[key] = true
       out[#out + 1] = host
       if #out >= 30 then break end
     end
