@@ -1,8 +1,23 @@
-# Security Policy
+# Security policy
 
-## Reporting a Vulnerability
+## Report a concern privately
 
-If you discover a security vulnerability in `rspamd-mammoth` (such as a prompt-injection bypass, DoS vector, auth bypass, or panic in untrusted input parsing), please report it privately via GitHub Security Advisories on this repository instead of opening a public issue.
+[Send a private report on GitHub](https://github.com/ressl/rspamd-mammoth/security/advisories/new)
+or contact [Robert Ressl](mailto:rr@ressl.ch) with the subject
+`Rspamd Mammoth security`. Please keep sensitive details out of public
+issues and pull requests. English and German are welcome.
+
+Include the affected version or commit and a brief description of the impact.
+Use fictional mail and synthetic domains. Omit message bodies, real headers,
+addresses, API keys, production configuration and full mail logs.
+
+## Scope
+
+This policy covers the Rust sidecar and the supplied Rspamd integration.
+The [latest release](https://github.com/ressl/rspamd-mammoth/releases/latest)
+is the reference for fixes. For a development build include the commit ID.
+Report problems in upstream Rspamd or an external service directly to the
+respective maintainer through its private reporting process.
 
 ## Security Design Principles
 

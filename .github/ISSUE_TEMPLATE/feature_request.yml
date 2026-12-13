@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest an improvement to the Rspamd integration.
+body:
+- type: markdown
+  attributes:
+    value: This issue is public. English and German are welcome. Use synthetic mail. Omit addresses, real mail, production logs and
+      private configuration. For a confidential report, follow the [security policy](https://github.com/ressl/rspamd-mammoth/security/policy).
+- type: textarea
+  id: goal
+  attributes:
+    label: What would you like to do?
+    description: Which task are you trying to complete?
+  validations:
+    required: true
+- type: textarea
+  id: outcome
+  attributes:
+    label: What would a good result look like?
+    description: Describe the change you would notice in your workflow.
+  validations:
+    required: true
+- type: textarea
+  id: current
+  attributes:
+    label: How do you handle it today?
+    description: Describe any workaround or limitation.

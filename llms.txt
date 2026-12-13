@@ -1,0 +1,13 @@
+# Rspamd Mammoth
+
+> A Rust sidecar and a Lua postfilter that combine Rspamd mail signals with model predictions.
+
+## Documentation
+
+- [README](https://raw.githubusercontent.com/ressl/rspamd-mammoth/main/README.md): What the project does and how to get started.
+- [Agent guide](https://raw.githubusercontent.com/ressl/rspamd-mammoth/main/AGENTS.md): Repository layout, constraints and verification steps.
+- [Configuration](https://raw.githubusercontent.com/ressl/rspamd-mammoth/main/config/rspamd-mammoth.example.toml): Annotated service configuration.
+- [CI](https://raw.githubusercontent.com/ressl/rspamd-mammoth/main/.github/workflows/ci.yml): Build and test definitions.
+- [Accessibility](https://raw.githubusercontent.com/ressl/rspamd-mammoth/main/ACCESSIBILITY.md): Current limitations and how to report a barrier.
+- [Security policy](https://raw.githubusercontent.com/ressl/rspamd-mammoth/main/SECURITY.md): How to report a concern privately.
+- [Licence](https://raw.githubusercontent.com/ressl/rspamd-mammoth/main/LICENSE): Licence text for this project.

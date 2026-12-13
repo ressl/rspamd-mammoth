@@ -4,11 +4,21 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-unsafe%20forbidden-orange.svg)](#architecture)
 
-A Lua postfilter combines Rspamd’s authentication checks with model predictions to help distinguish spam, phishing, business email compromise and prompt injection.
+Rspamd Mammoth adds a second opinion to your mail filter. A Lua postfilter
+combines Rspamd's local authentication signals with a model prediction from
+a Rust sidecar. The result appears as Rspamd symbols that you can review
+before assigning scores.
 
-The Rust sidecar uses about 5 MiB of RAM and calls [Mammoth-1](https://huggingface.co/baselabs/mammoth-1) through the TypeSafe SystemOne `/v1/systemone` endpoint.
+**Start in shadow mode.** Keep the symbols at zero weight while comparing
+the verdicts with your own mail policy. Review what data your chosen
+inference endpoint receives before processing real messages.
 
----
+[Setup for Mailcow or Rspamd](#quick-start-mailcow--standalone-rspamd) · [Example configuration](config/rspamd-mammoth.example.toml) · [HTTP API](#http-endpoints)
+
+[Agent guide](https://github.com/ressl/rspamd-mammoth/blob/main/AGENTS.md) · [Documentation index](https://ressl.github.io/rspamd-mammoth/llms.txt)
+
+The Rust sidecar uses about 5 MiB of RAM and calls [Mammoth-1](https://huggingface.co/baselabs/mammoth-1)
+through the TypeSafe SystemOne `/v1/systemone` endpoint.
 
 ## Why a Decision Model Instead of `GPT_SPAM`?
 
@@ -169,14 +179,14 @@ lua tests/lua_postfilter.lua
 
 ---
 
-## Support
-
-If `rspamd-mammoth` saves you from phishing or spam on your mail server, consider supporting my open-source work:
-
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-ressl-ffdd00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ressl)
-
 **Robert Ressl** · [ressl.ch](https://ressl.ch) · [@ressl](https://github.com/ressl)
 
 ## License
 
 [MIT](LICENSE)
+
+## Support the project
+
+If this helped you, [star the repository](https://github.com/ressl/rspamd-mammoth) to help others find it.
+You can also support ongoing work through [GitHub Sponsors](https://github.com/sponsors/ressl)
+or [Buy Me a Coffee](https://buymeacoffee.com/ressl). Both are optional.
