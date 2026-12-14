@@ -17,8 +17,14 @@ inference endpoint receives before processing real messages.
 
 [Agent guide](https://github.com/ressl/rspamd-mammoth/blob/main/AGENTS.md) · [Documentation index](https://ressl.github.io/rspamd-mammoth/llms.txt)
 
+**Pre-1.0** · [Changelog](CHANGELOG.md) · [Releases](https://github.com/ressl/rspamd-mammoth/releases) · [Checks](https://github.com/ressl/rspamd-mammoth/actions/workflows/project.yml)
+
 The Rust sidecar uses about 5 MiB of RAM and calls [Mammoth-1](https://huggingface.co/baselabs/mammoth-1)
 through the TypeSafe SystemOne `/v1/systemone` endpoint.
+
+## Compare two decisions in shadow mode
+
+Use a synthetic message with the [sample configuration](config/rspamd-mammoth.example.toml). Compare the Rspamd result with the model prediction in shadow mode and verify that the original delivery decision stays in effect.
 
 ## Why a Decision Model Instead of `GPT_SPAM`?
 
